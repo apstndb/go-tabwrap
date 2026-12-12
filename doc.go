@@ -22,7 +22,9 @@
 //
 // [Condition.EastAsianWidth], [Condition.ControlSequences], and
 // [Condition.ControlSequences8Bit] follow displaywidth.Options semantics for
-// width measurement and wrapping.
+// width measurement and wrapping. Use valid UTF-8 for predictable grapheme
+// and line boundaries. With control sequences enabled, an incomplete UTF-8
+// sequence before a final newline can absorb the newline into a cluster.
 //
 // # Wrapping and Truncation
 //
@@ -39,9 +41,11 @@
 // consumed source, so callers must use Rest rather than the byte length of
 // [CutResult.Text] to advance input. Natural LF, CRLF, and CR are consumed and
 // reported separately in [CutResult.LineBreak]. A positive width never splits a
-// grapheme cluster; an overwide first token is emitted whole and reported through
-// [CutResult.Overflow]. A non-positive Cut width is unbounded for one logical
-// line.
+// grapheme cluster. An overwide first token and any following zero-width
+// tokens stay together. [CutResult.Overflow] and [WrapLine.Overflow] compare
+// rendered width with a positive line budget. This catches changes in
+// grapheme width when a character joins a space inserted by tab expansion.
+// A non-positive Cut width is unbounded for one logical line.
 //
 // [WrapLines] exposes the same wrapping model as structured lines, with separate
 // first-line and continuation widths. Natural line breaks are preserved while
@@ -50,7 +54,7 @@
 //
 // [Truncate] is primarily a fitting helper. For a positive maxWidth, it expands
 // tabs, truncates the input to fit, and appends the tail when truncation occurs;
-// if the tail itself is too wide, the tail is truncated first. When maxWidth <=
+// the tail can itself be shortened to honor the cap. When maxWidth <=
 // 0, nothing fits and Truncate returns an empty string. Use [TruncateInfo] when
 // callers also need the resulting display width or a truncation flag.
 //

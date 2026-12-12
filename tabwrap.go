@@ -138,6 +138,9 @@ func (c Condition) stringWidth(s string, opts displaywidth.Options) int {
 // LF, CRLF, and CR line breaks reset the column, and for multi-line strings
 // the result is the width of the widest line. EastAsianWidth, ControlSequences, and
 // ControlSequences8Bit affect how individual graphemes are counted.
+//
+// StringWidth measures source tab stops. After [Condition.ExpandTab], an
+// extending character can join the last inserted space and change the width.
 func (c Condition) StringWidth(s string) int {
 	return c.stringWidth(s, c.options())
 }
@@ -211,17 +214,17 @@ type CutResult struct {
 	Rest string
 	// Width is the display width of Text.
 	Width int
-	// Overflow reports that the first visible token was wider than width and was
-	// consumed whole to guarantee progress.
+	// Overflow reports whether Text exceeds a positive width.
 	Overflow bool
 }
 
 // Cut consumes one render-ready fragment of s.
 //
 // For a positive width, Cut consumes complete grapheme clusters and tabs until
-// the next token would exceed width. If the first visible token is wider than
-// width, Cut consumes it whole and reports Overflow. A non-positive width is
-// unbounded for the first logical line.
+// the next positive-width token would exceed width. An overwide first token
+// is consumed whole, including any following zero-width tokens. A non-positive
+// width is unbounded for the first logical line. Cut chooses boundaries in the
+// source but reports Width and Overflow after expanding tabs.
 //
 // A terminating LF, CRLF, or CR is consumed into LineBreak. Rest is always an
 // exact suffix of s and starts after that line break, so repeated calls on a
@@ -249,12 +252,8 @@ func (c Condition) Cut(s string, width int) CutResult {
 			break
 		}
 
-		wouldOverflow := width > 0 && result.Width+token.width > width
-		if wouldOverflow && result.Width > 0 {
+		if width > 0 && token.width > 0 && result.Width > 0 && result.Width+token.width > width {
 			break
-		}
-		if wouldOverflow {
-			result.Overflow = true
 		}
 
 		if token.tab {
@@ -276,9 +275,12 @@ func (c Condition) Cut(s string, width int) CutResult {
 
 	if hasTab {
 		result.Text = b.String()
+		// A character after a tab can join the last inserted space.
+		result.Width = c.stringWidth(result.Text, opts)
 	} else {
 		result.Text = s[:textEnd]
 	}
+	result.Overflow = width > 0 && result.Width > width
 	result.Rest = s[consumed:]
 	return result
 }
@@ -298,7 +300,7 @@ type WrapLine struct {
 	LineBreak string
 	// Width is the display width of Text.
 	Width int
-	// Overflow reports that an overwide token was emitted whole on this line.
+	// Overflow reports whether Text exceeds the positive width for this line.
 	Overflow bool
 }
 
@@ -403,7 +405,7 @@ func (c Condition) wrap(s string, firstWidth int, restWidth int, collectLines bo
 
 		if value == "\t" {
 			tokenWidth = c.tabWidth() - col%c.tabWidth()
-			if width > 0 && col+tokenWidth > width && col > 0 {
+			if width > 0 && tokenWidth > 0 && col+tokenWidth > width && col > 0 {
 				emitLineBreak("\n")
 				tokenWidth = c.tabWidth()
 			}
@@ -416,7 +418,7 @@ func (c Condition) wrap(s string, firstWidth int, restWidth int, collectLines bo
 			continue
 		}
 
-		if width > 0 && col+tokenWidth > width && col > 0 {
+		if width > 0 && tokenWidth > 0 && col+tokenWidth > width && col > 0 {
 			emitLineBreak("\n")
 		}
 		writeString(value)
@@ -438,7 +440,8 @@ func (c Condition) wrap(s string, firstWidth int, restWidth int, collectLines bo
 //
 // Tabs are indivisible tokens: if a tab does not fit on the current line the
 // entire tab moves to the next line. Tabs in the output are expanded to
-// spaces so the result is render-ready.
+// spaces so the result is render-ready. Zero-width tokens following an
+// overwide token do not start another line.
 //
 // Existing line breaks are preserved. When width <= 0 the string is returned
 // with tabs expanded but no wrapping applied.
@@ -844,6 +847,10 @@ type TruncateResult struct {
 // relative to the column where tail is appended. When maxWidth <= 0, nothing
 // fits and an empty string is returned.
 //
+// If joining tail to the prefix makes a wider grapheme, Truncate first
+// shortens the prefix. If the result still exceeds maxWidth, the final cut
+// can shorten or drop the tail.
+//
 // ControlSequences8Bit follows displaywidth and is ignored here, even when it
 // is enabled for StringWidth and Wrap. This can make 8-bit C1 sequences count
 // as zero-width for measurement but not for truncation; go-tabwrap keeps that
@@ -853,7 +860,8 @@ func (c Condition) Truncate(s string, maxWidth int, tail string) string {
 }
 
 // TruncateInfo truncates s like [Condition.Truncate] and also returns the
-// resulting display width and whether truncation occurred.
+// resulting display width and whether truncation occurred. The width cap
+// takes priority over retaining the full tail.
 //
 // Multi-line input is truncated line by line so the reported width follows the
 // package width model: the widest output line determines Width. When maxWidth
@@ -899,10 +907,10 @@ func (c Condition) TruncateInfo(s string, maxWidth int, tail string) TruncateRes
 
 func (c Condition) truncateLineInfo(s string, maxWidth int, tail string, opts displaywidth.Options) TruncateResult {
 	expanded := s
-	width := c.stringWidth(expanded, opts)
 	if strings.Contains(s, "\t") {
-		expanded, width = c.expandTabSpacesWithOptionsAndWidth(s, opts)
+		expanded = c.expandTabSpacesWithOptions(s, opts)
 	}
+	width := c.stringWidth(expanded, opts)
 	if width <= maxWidth {
 		return TruncateResult{
 			Text:  expanded,
@@ -911,9 +919,22 @@ func (c Condition) truncateLineInfo(s string, maxWidth int, tail string, opts di
 	}
 
 	text := opts.TruncateString(expanded, maxWidth, tail)
+	width = c.stringWidth(text, opts)
+	if excess := width - maxWidth; excess > 0 {
+		// The tail can widen the preceding cluster (e.g. "#" + VS16).
+		// Retry once to keep the marker and any trailing ANSI resets.
+		text = opts.TruncateString(expanded, max(0, maxWidth-excess), tail)
+		width = c.stringWidth(text, opts)
+		if width > maxWidth {
+			// Even a zero-column prefix can combine with the tail. Fit the
+			// joined clusters directly rather than retrying for each column.
+			text = opts.TruncateString(text, maxWidth, "")
+			width = c.stringWidth(text, opts)
+		}
+	}
 	return TruncateResult{
 		Text:      text,
-		Width:     c.stringWidth(text, opts),
+		Width:     width,
 		Truncated: true,
 	}
 }

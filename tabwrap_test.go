@@ -377,6 +377,19 @@ func TestCut(t *testing.T) {
 			want:  CutResult{Text: "🇯🇵", Rest: "!", Width: 2, Overflow: true},
 		},
 		{
+			name:  "overwide grapheme keeps trailing zero-width text",
+			s:     "🇯🇵\u200b!",
+			width: 1,
+			want:  CutResult{Text: "🇯🇵\u200b", Rest: "!", Width: 2, Overflow: true},
+		},
+		{
+			name:  "overwide grapheme keeps the reset before a break",
+			c:     Condition{ControlSequences: true},
+			s:     "\x1b[31m🇯🇵\x1b[0m!",
+			width: 1,
+			want:  CutResult{Text: "\x1b[31m🇯🇵\x1b[0m", Rest: "!", Width: 2, Overflow: true},
+		},
+		{
 			name:  "combining grapheme stays whole",
 			s:     "e\u0301!",
 			width: 1,
@@ -577,6 +590,21 @@ func TestWrapLines(t *testing.T) {
 			},
 		},
 		{
+			name:       "zero-width suffix stays on the overwide line",
+			s:          "🇯🇵\u200b",
+			firstWidth: 1,
+			restWidth:  1,
+			want:       []WrapLine{{Text: "🇯🇵\u200b", Width: 2, Overflow: true}},
+		},
+		{
+			name:       "overwide tab moves whole before trimming",
+			c:          Condition{TrimTrailingSpace: true},
+			s:          "ab\tX",
+			firstWidth: 3,
+			restWidth:  3,
+			want:       []WrapLine{{Text: "ab", Width: 2, LineBreak: "\n"}, {LineBreak: "\n"}, {Text: "X", Width: 1}},
+		},
+		{
 			name:       "non-positive lanes are unbounded",
 			s:          "a\tb\rc\td",
 			firstWidth: 0,
@@ -640,6 +668,8 @@ func TestWrapLinesMatchesWrap(t *testing.T) {
 		"ab\tcd",
 		"日本語",
 		"e\u0301🇯🇵!",
+		"🇯🇵\u200b",
+		"あ\x00",
 		"a\n\nb",
 		"a\r\nb\rc\n",
 		"\x1b[31mhello world\x1b[0m",
@@ -665,7 +695,7 @@ func TestWrapLinesWidthUsesRenderedText(t *testing.T) {
 	t.Parallel()
 
 	c := Condition{}
-	const input = "aa\t\ufe0f"
+	const input = "\t\U0001F3FB"
 	lines := c.WrapLines(input, 0, 0)
 	if len(lines) != 1 {
 		t.Fatalf("WrapLines() returned %d lines, want 1: %+v", len(lines), lines)
@@ -676,6 +706,35 @@ func TestWrapLinesWidthUsesRenderedText(t *testing.T) {
 	}
 	if got, want := lines[0].Width, renderedWidth; got != want {
 		t.Errorf("WrapLines()[0].Width = %d, rendered text width = %d; line=%+v", got, want, lines[0])
+	}
+}
+
+func TestRenderedTabWidths(t *testing.T) {
+	t.Parallel()
+
+	// Expanding the tab can change the cluster containing the following
+	// modifier. The direction and size of the change depend on displaywidth.
+	for _, s := range []string{"\t\U0001F3FB", "aa\t\ufe0f", "a\t\u0301"} {
+		expanded := ExpandTab(s)
+		rendered := StringWidth(expanded)
+		for _, w := range []int{0, 1, 4, 6} {
+			cut := Cut(s, w)
+			if cut.Width != StringWidth(cut.Text) || cut.Overflow != (w > 0 && cut.Width > w) {
+				t.Errorf("Cut(%q, %d) = %+v, measured %d", s, w, cut, StringWidth(cut.Text))
+			}
+			for _, line := range WrapLines(s, w, w) {
+				if line.Width != StringWidth(line.Text) || line.Overflow != (w > 0 && line.Width > w) {
+					t.Errorf("WrapLines(%q, %d): %+v, measured %d", s, w, line, StringWidth(line.Text))
+				}
+			}
+			if w > 0 {
+				got := TruncateInfo(s, w, ".")
+				if got.Width != StringWidth(got.Text) || got.Width > w || got.Truncated != (rendered > w) ||
+					(!got.Truncated && got.Text != expanded) {
+					t.Errorf("TruncateInfo(%q, %d) = %+v, expanded width %d", s, w, got, rendered)
+				}
+			}
+		}
 	}
 }
 
@@ -881,6 +940,34 @@ func TestTruncateInfo(t *testing.T) {
 				t.Errorf("Truncate(%q, %d, %q) = %q, want TruncateInfo.Text %q", tt.s, tt.max, tt.tail, text, got.Text)
 			}
 		})
+	}
+}
+
+func TestTruncateTailJoin(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		s, tail string
+		width   int
+		styled  bool
+	}{
+		{"#x", "\ufe0f", 1, false},
+		{"123ab", "\ufe0f.", 3, false},
+		{"\ufe0fabcdef", "\ufe0f", 1, false},
+		{"\x1b[31m#x\x1b[0m", "\ufe0f", 1, true},
+		{"\x1b[31m\ufe0fabc\x1b[0m", "\ufe0f", 1, true},
+	} {
+		c := Condition{ControlSequences: tt.styled}
+		got := c.TruncateInfo(tt.s, tt.width, tt.tail)
+		if !got.Truncated || got.Width != c.StringWidth(got.Text) || got.Width > tt.width {
+			t.Errorf("TruncateInfo(%q, %d, %q) = %+v", tt.s, tt.width, tt.tail, got)
+		}
+		if tt.styled && (!strings.HasPrefix(got.Text, "\x1b[31m") || !strings.HasSuffix(got.Text, "\x1b[0m")) {
+			t.Errorf("lost SGR around %q: %q", tt.s, got.Text)
+		}
+		if tt.s == "123ab" && !strings.HasSuffix(got.Text, tt.tail) {
+			t.Errorf("lost tail %q in %q", tt.tail, got.Text)
+		}
 	}
 }
 
@@ -1606,13 +1693,15 @@ func TestWrapSGRCarryOverLineIndependence(t *testing.T) {
 	}
 }
 
-func FuzzExpandTabPreservesWidth(f *testing.F) {
+func FuzzExpandTab(f *testing.F) {
 	for _, seed := range []string{
 		"",
 		"a\tb",
 		"ab\t\r\ncd\t",
 		"日本\t語",
 		"e\u0301\tz",
+		"\t\U0001F3FB",
+		"aa\t\ufe0f",
 	} {
 		f.Add(seed)
 	}
@@ -1622,8 +1711,23 @@ func FuzzExpandTabPreservesWidth(f *testing.F) {
 			t.Skip()
 		}
 		c := NewCondition()
-		if got, want := c.StringWidth(c.ExpandTab(s)), c.StringWidth(s); got != want {
-			t.Fatalf("StringWidth(ExpandTab(%q)) = %d, want %d", s, got, want)
+		// Returning the original tab must preserve every byte. Build the
+		// expected expansion separately from the reported tab stops.
+		var want strings.Builder
+		rest := s
+		original := c.ExpandTabFunc(s, func(n int) string {
+			before, after, found := strings.Cut(rest, "\t")
+			if !found || n <= 0 || n > c.TabWidth {
+				t.Fatalf("unexpected tab expansion of %d in %q", n, rest)
+			}
+			want.WriteString(before)
+			want.WriteString(strings.Repeat(" ", n))
+			rest = after
+			return "\t"
+		})
+		want.WriteString(rest)
+		if got := c.ExpandTab(s); original != s || strings.Contains(rest, "\t") || got != want.String() {
+			t.Fatalf("ExpandTab(%q) = %q, want %q, original %q", s, got, want.String(), original)
 		}
 	})
 }
@@ -1632,6 +1736,9 @@ func FuzzTruncateSingleLineWidth(f *testing.F) {
 	f.Add("hello world", "...", 8)
 	f.Add("a\tbc", "...", 5)
 	f.Add("日本語テスト", "...", 7)
+	f.Add("#x", "\ufe0f", 0)
+	f.Add("\ufe0fabcdef", "\ufe0f", 0)
+	f.Add("aa\t\ufe0f", "", 3)
 
 	f.Fuzz(func(t *testing.T, s, tail string, maxWidth int) {
 		if !utf8.ValidString(s) || !utf8.ValidString(tail) {
@@ -1647,9 +1754,9 @@ func FuzzTruncateSingleLineWidth(f *testing.F) {
 		maxWidth++
 
 		c := NewCondition()
-		got := c.Truncate(s, maxWidth, tail)
-		if width := c.StringWidth(got); width > maxWidth {
-			t.Fatalf("StringWidth(Truncate(%q, %d, %q)) = %d, want <= %d; got %q", s, maxWidth, tail, width, maxWidth, got)
+		got := c.TruncateInfo(s, maxWidth, tail)
+		if width := c.StringWidth(got.Text); width > maxWidth || width != got.Width {
+			t.Fatalf("TruncateInfo(%q, %d, %q) = %+v, measured %d", s, maxWidth, tail, got, width)
 		}
 	})
 }
@@ -1669,26 +1776,18 @@ func FuzzCutProgress(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, s string, width int) {
-		if !utf8.ValidString(s) {
-			t.Skip()
-		}
 		width %= 40
-
-		rest := s
-		var reconstructed strings.Builder
-		for steps := 0; rest != ""; steps++ {
-			if steps > len(s) {
-				t.Fatalf("Cut loop exceeded source byte length for %q", s)
-			}
+		valid := utf8.ValidString(s)
+		for rest := s; rest != ""; {
 			result := Cut(rest, width)
-			if len(result.Rest) >= len(rest) {
-				t.Fatalf("Cut(%q, %d) did not make progress: %+v", rest, width, result)
+			if len(result.Rest) >= len(rest) || !strings.HasSuffix(rest, result.Rest) {
+				t.Fatalf("Cut(%q, %d) did not advance to a suffix: %+v", rest, width, result)
 			}
-			reconstructed.WriteString(rest[:len(rest)-len(result.Rest)])
+			if valid && (!utf8.ValidString(result.Text) || strings.ContainsAny(result.Text, "\r\n") ||
+				result.Width != StringWidth(result.Text) || result.Overflow != (width > 0 && result.Width > width)) {
+				t.Fatalf("Cut(%q, %d) returned invalid fragment: %+v", rest, width, result)
+			}
 			rest = result.Rest
-		}
-		if got := reconstructed.String(); got != s {
-			t.Fatalf("reconstructed source = %q, want %q", got, s)
 		}
 	})
 }
